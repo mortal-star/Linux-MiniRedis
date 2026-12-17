@@ -1,0 +1,25 @@
+# Build outputs
+build/
+bin/
+*.o
+*.d
+miniredis
+miniredis-server
+miniredis-client
+
+# Runtime persistence files & test artifacts
+data/*.rdb
+data/*.tmp
+data/*.aof
+*.pcap
+*.log
+vgcore.*
+core
+
+# Editor / OS junk
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
