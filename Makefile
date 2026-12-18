@@ -12,8 +12,9 @@ SERVER_OBJS := $(CORE_OBJS) $(BUILD_DIR)/server.o
 CLI_BIN    := $(BIN_DIR)/miniredis
 SERVER_BIN := $(BIN_DIR)/miniredis-server
 CLIENT_BIN := $(BIN_DIR)/miniredis-client
+BENCH_BIN  := $(BIN_DIR)/bench_ds
 
-.PHONY: all cli server client clean dirs help
+.PHONY: all cli server client bench test-lab1 clean dirs help
 
 all: cli server client
 
@@ -29,6 +30,13 @@ server: dirs $(SERVER_OBJS) $(BUILD_DIR)/main_server.o
 client: dirs $(BUILD_DIR)/client.o
 	$(CC) $(CFLAGS) $(BUILD_DIR)/client.o -o $(CLIENT_BIN) $(LDFLAGS)
 
+bench: dirs $(BUILD_DIR)/kvstore.o $(BUILD_DIR)/bench_ds.o
+	$(CC) $(CFLAGS) $(BUILD_DIR)/kvstore.o $(BUILD_DIR)/bench_ds.o -o $(BENCH_BIN) $(LDFLAGS)
+	./$(BENCH_BIN)
+
+test-lab1: cli
+	bash tests/test_lab1.sh $(CLI_BIN)
+
 $(BUILD_DIR)/%.o: src/%.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -39,6 +47,9 @@ $(BUILD_DIR)/main_server.o: src/main.c | dirs
 	$(CC) $(CFLAGS) -DMINIREDIS_MODE_SERVER -c $< -o $@
 
 $(BUILD_DIR)/client.o: client/client.c | dirs
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/bench_ds.o: tests/bench_ds.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

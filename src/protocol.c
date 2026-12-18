@@ -2,17 +2,185 @@
 #include "kvstore.h"
 #include "persistence.h"
 
+#include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
-/*
- * TODO(Lab 1 / Lab 3): Implement command parsing (SET, GET, DEL, SAVE, STATS, EXIT)
- * including optional space-containing values and protocol response formatting.
- */
+#define PROTO_MAX_KEY 1024
+#define PROTO_STACK_VAL 4096
+
+static const char *skip_ws(const char *p) {
+    while (*p != '\0' && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        ++p;
+    }
+    return p;
+}
+
+static const char *read_token(const char *p, char *out, size_t out_size, int *truncated) {
+    size_t n = 0;
+    *truncated = 0;
+    p = skip_ws(p);
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        if (n + 1 < out_size) {
+            out[n++] = *p;
+        } else {
+            *truncated = 1;
+        }
+        ++p;
+    }
+    out[n] = '\0';
+    return p;
+}
 
 int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
-    (void)line;
-    if (resp_buf != NULL && resp_size > 0) {
-        snprintf(resp_buf, resp_size, "ERR not implemented yet\n");
+    if (resp_buf == NULL || resp_size == 0) {
+        return PROTO_CONTINUE;
     }
+    resp_buf[0] = '\0';
+
+    if (line == NULL) {
+        snprintf(resp_buf, resp_size, "ERR invalid input\n");
+        return PROTO_CONTINUE;
+    }
+
+    const char *p = skip_ws(line);
+    if (*p == '\0') {
+        return PROTO_CONTINUE;
+    }
+
+    char cmd[32];
+    int cmd_trunc = 0;
+    p = read_token(p, cmd, sizeof(cmd), &cmd_trunc);
+    if (cmd_trunc) {
+        snprintf(resp_buf, resp_size, "ERR unknown command\n");
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "SET") == 0) {
+        char key[PROTO_MAX_KEY];
+        int key_trunc = 0;
+        p = read_token(p, key, sizeof(key), &key_trunc);
+        if (key[0] == '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
+            return PROTO_CONTINUE;
+        }
+        if (key_trunc) {
+            snprintf(resp_buf, resp_size, "ERR key too long\n");
+            return PROTO_CONTINUE;
+        }
+
+        /* Remaining non-empty portion (allowing spaces inside Value) */
+        const char *val_start = skip_ws(p);
+        if (*val_start == '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
+            return PROTO_CONTINUE;
+        }
+
+        const char *val_end = val_start + strlen(val_start);
+        while (val_end > val_start &&
+               (val_end[-1] == ' ' || val_end[-1] == '\t' ||
+                val_end[-1] == '\r' || val_end[-1] == '\n')) {
+            --val_end;
+        }
+
+        size_t val_len = (size_t)(val_end - val_start);
+        if (val_len == 0) {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
+            return PROTO_CONTINUE;
+        }
+
+        char stack_val[PROTO_STACK_VAL];
+        char *val = stack_val;
+        if (val_len >= sizeof(stack_val)) {
+            val = (char *)malloc(val_len + 1);
+            if (val == NULL) {
+                snprintf(resp_buf, resp_size, "ERR out of memory\n");
+                return PROTO_CONTINUE;
+            }
+        }
+        memcpy(val, val_start, val_len);
+        val[val_len] = '\0';
+
+        int rc = kv_set(key, val);
+        if (val != stack_val) {
+            free(val);
+        }
+
+        if (rc == KV_OK) {
+            snprintf(resp_buf, resp_size, "OK\n");
+        } else if (rc == KV_ERR_NOMEM) {
+            snprintf(resp_buf, resp_size, "ERR out of memory\n");
+        } else {
+            snprintf(resp_buf, resp_size, "ERR set failed\n");
+        }
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "GET") == 0) {
+        char key[PROTO_MAX_KEY];
+        int key_trunc = 0;
+        p = read_token(p, key, sizeof(key), &key_trunc);
+        if (key[0] == '\0' || *skip_ws(p) != '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'GET' command\n");
+            return PROTO_CONTINUE;
+        }
+        if (key_trunc) {
+            snprintf(resp_buf, resp_size, "ERR key too long\n");
+            return PROTO_CONTINUE;
+        }
+
+        char val_buf[8192];
+        int rc = kv_get(key, val_buf, sizeof(val_buf));
+        if (rc == KV_OK) {
+            int written = snprintf(resp_buf, resp_size, "%s\n", val_buf);
+            if (written < 0 || (size_t)written >= resp_size) {
+                snprintf(resp_buf, resp_size, "ERR value too large for response\n");
+            }
+        } else if (rc == KV_ERR_NOT_FOUND) {
+            snprintf(resp_buf, resp_size, "(nil)\n");
+        } else if (rc == KV_ERR_BUF_SMALL) {
+            snprintf(resp_buf, resp_size, "ERR value too large\n");
+        } else {
+            snprintf(resp_buf, resp_size, "ERR get failed\n");
+        }
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "DEL") == 0) {
+        char key[PROTO_MAX_KEY];
+        int key_trunc = 0;
+        p = read_token(p, key, sizeof(key), &key_trunc);
+        if (key[0] == '\0' || *skip_ws(p) != '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'DEL' command\n");
+            return PROTO_CONTINUE;
+        }
+        if (key_trunc) {
+            snprintf(resp_buf, resp_size, "ERR key too long\n");
+            return PROTO_CONTINUE;
+        }
+
+        int rc = kv_delete(key);
+        if (rc == KV_OK) {
+            snprintf(resp_buf, resp_size, "OK\n");
+        } else if (rc == KV_ERR_NOT_FOUND) {
+            snprintf(resp_buf, resp_size, "(nil)\n");
+        } else {
+            snprintf(resp_buf, resp_size, "ERR delete failed\n");
+        }
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "EXIT") == 0 || strcasecmp(cmd, "QUIT") == 0) {
+        if (*skip_ws(p) != '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for '%s' command\n", cmd);
+            return PROTO_CONTINUE;
+        }
+        snprintf(resp_buf, resp_size, "Bye!\n");
+        return PROTO_EXIT;
+    }
+
+    snprintf(resp_buf, resp_size, "ERR unknown command\n");
     return PROTO_CONTINUE;
 }
