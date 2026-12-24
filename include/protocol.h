@@ -7,6 +7,11 @@
 #define PROTO_CONTINUE 0
 #define PROTO_EXIT     1
 
+/* Optional callback to format server runtime statistics into a single line */
+typedef void (*protocol_stats_cb)(char *buf, size_t size);
+
+void protocol_set_stats_cb(protocol_stats_cb cb);
+
 /*
  * Parse a single command line (with or without trailing \r\n), execute the
  * corresponding database / persistence command, and write the protocol response

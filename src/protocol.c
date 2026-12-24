@@ -11,6 +11,12 @@
 #define PROTO_MAX_KEY 1024
 #define PROTO_STACK_VAL 4096
 
+static protocol_stats_cb g_stats_cb = NULL;
+
+void protocol_set_stats_cb(protocol_stats_cb cb) {
+    g_stats_cb = cb;
+}
+
 static const char *skip_ws(const char *p) {
     while (*p != '\0' && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
         ++p;
@@ -199,6 +205,19 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
             snprintf(resp_buf, resp_size, "ERR background save already in progress\n");
         } else {
             snprintf(resp_buf, resp_size, "ERR background save failed\n");
+        }
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "STATS") == 0) {
+        if (*skip_ws(p) != '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'STATS' command\n");
+            return PROTO_CONTINUE;
+        }
+        if (g_stats_cb != NULL) {
+            g_stats_cb(resp_buf, resp_size);
+        } else {
+            snprintf(resp_buf, resp_size, "keys=%zu\n", kv_count());
         }
         return PROTO_CONTINUE;
     }

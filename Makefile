@@ -15,7 +15,7 @@ CLIENT_BIN := $(BIN_DIR)/miniredis-client
 BENCH_BIN  := $(BIN_DIR)/bench_ds
 COW_BIN    := $(BIN_DIR)/test_cow
 
-.PHONY: all cli server client bench test-lab1 test-lab2 clean dirs help
+.PHONY: all cli server client bench test-lab1 test-lab2 test-lab3 clean dirs help
 
 all: cli server client
 
@@ -41,6 +41,9 @@ test-lab1: cli
 test-lab2: cli dirs $(CORE_OBJS) $(BUILD_DIR)/test_cow.o
 	$(CC) $(CFLAGS) $(CORE_OBJS) $(BUILD_DIR)/test_cow.o -o $(COW_BIN) $(LDFLAGS)
 	bash tests/test_lab2.sh $(CLI_BIN) $(COW_BIN)
+
+test-lab3: server client
+	bash tests/test_lab3.sh $(SERVER_BIN) $(CLIENT_BIN)
 
 $(BUILD_DIR)/%.o: src/%.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@

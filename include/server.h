@@ -8,6 +8,7 @@ typedef struct {
     int port;
     int use_edge_trigger;   /* 0: LT (default), 1: ET (Lab 4 optional) */
     int idle_timeout_sec;   /* 0: disabled, >0: disconnect idle clients */
+    int autosave_sec;       /* 0: disabled, >0: periodic background snapshot */
     const char *rdb_path;
     const char *aof_path;
 } ServerConfig;

@@ -155,6 +155,12 @@ static int run_cli(int autosave_sec) {
 
 static void print_usage(const char *prog) {
     printf("Usage: %s [options]\n"
+#ifdef MINIREDIS_MODE_SERVER
+           "  --ip <addr>        Bind IP address (default: 0.0.0.0)\n"
+           "  --port <port>      Listen TCP port (default: 6379)\n"
+           "  --timeout <sec>    Idle client read timeout in seconds (default: 0, disabled)\n"
+           "  --et               Use epoll edge-triggered mode (Lab 4)\n"
+#endif
            "  --rdb <path>       Snapshot file path (default: %s)\n"
            "  --aof              Enable AOF incremental logging & hybrid recovery\n"
            "  --aof-file <path>  AOF file path (default: %s)\n"
@@ -168,6 +174,12 @@ int main(int argc, char *argv[]) {
     const char *aof_path = MINIREDIS_DEFAULT_AOF;
     int aof_enabled = 0;
     int autosave_sec = 0;
+#ifdef MINIREDIS_MODE_SERVER
+    const char *bind_ip = "0.0.0.0";
+    int port = 6379;
+    int idle_timeout_sec = 0;
+    int use_et = 0;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--rdb") == 0 && i + 1 < argc) {
@@ -179,6 +191,16 @@ int main(int argc, char *argv[]) {
             aof_enabled = 1;
         } else if (strcmp(argv[i], "--autosave") == 0 && i + 1 < argc) {
             autosave_sec = atoi(argv[++i]);
+#ifdef MINIREDIS_MODE_SERVER
+        } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
+            bind_ip = argv[++i];
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+            idle_timeout_sec = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--et") == 0) {
+            use_et = 1;
+#endif
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -192,8 +214,44 @@ int main(int argc, char *argv[]) {
     persistence_configure(rdb_path, aof_path, aof_enabled);
 
 #ifdef MINIREDIS_MODE_SERVER
-    (void)autosave_sec;
-    printf("MiniRedis server scaffold ready. (TODO: Lab 3 & Lab 4)\n");
+    printf("MiniRedis server starting...\n");
+    int load_rc = kv_load(rdb_path);
+    if (load_rc != PERSIST_OK) {
+        fprintf(stderr, "Warning: failed to load snapshot %s (code=%d), starting with empty DB.\n",
+                rdb_path, load_rc);
+    }
+    if (aof_enabled) {
+        int aof_rc = aof_load(aof_path);
+        if (aof_rc != PERSIST_OK) {
+            fprintf(stderr, "Warning: failed to replay AOF %s (code=%d).\n", aof_path, aof_rc);
+        }
+    }
+    printf("Database loaded (%zu records).\n", kv_count());
+
+    int server_fd = server_start(bind_ip, port);
+    if (server_fd < 0) {
+        kv_free();
+        return 1;
+    }
+
+    printf("MiniRedis server started.\n");
+    printf("Listening on %s:%d.\n", bind_ip, port);
+    printf("Waiting for client connections...\n");
+    fflush(stdout);
+
+    ServerConfig cfg;
+    cfg.bind_ip = bind_ip;
+    cfg.port = port;
+    cfg.use_edge_trigger = use_et;
+    cfg.idle_timeout_sec = idle_timeout_sec;
+    cfg.autosave_sec = autosave_sec;
+    cfg.rdb_path = rdb_path;
+    cfg.aof_path = aof_path;
+
+    server_run(server_fd, &cfg);
+    server_stop(server_fd);
+    kv_wait_bgsave(NULL);
+    printf("MiniRedis server stopped cleanly.\n");
 #else
     run_cli(autosave_sec);
 #endif
