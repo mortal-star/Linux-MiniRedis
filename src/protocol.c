@@ -104,6 +104,14 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         val[val_len] = '\0';
 
         int rc = kv_set(key, val);
+        if (rc == KV_OK) {
+            persistence_note_write();
+            if (persistence_is_aof_enabled()) {
+                if (aof_append_set(persistence_get_aof_path(), key, val) != PERSIST_OK) {
+                    fprintf(stderr, "[AOF] warning: failed to append SET %s\n", key);
+                }
+            }
+        }
         if (val != stack_val) {
             free(val);
         }
@@ -163,11 +171,34 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
 
         int rc = kv_delete(key);
         if (rc == KV_OK) {
+            persistence_note_write();
+            if (persistence_is_aof_enabled()) {
+                if (aof_append_del(persistence_get_aof_path(), key) != PERSIST_OK) {
+                    fprintf(stderr, "[AOF] warning: failed to append DEL %s\n", key);
+                }
+            }
             snprintf(resp_buf, resp_size, "OK\n");
         } else if (rc == KV_ERR_NOT_FOUND) {
             snprintf(resp_buf, resp_size, "(nil)\n");
         } else {
             snprintf(resp_buf, resp_size, "ERR delete failed\n");
+        }
+        return PROTO_CONTINUE;
+    }
+
+    if (strcasecmp(cmd, "SAVE") == 0 || strcasecmp(cmd, "BGSAVE") == 0) {
+        if (*skip_ws(p) != '\0') {
+            snprintf(resp_buf, resp_size, "ERR wrong number of arguments for '%s' command\n", cmd);
+            return PROTO_CONTINUE;
+        }
+        pid_t child_pid = -1;
+        int rc = kv_bgsave(persistence_get_rdb_path(), &child_pid);
+        if (rc == PERSIST_OK) {
+            snprintf(resp_buf, resp_size, "Background saving started (pid=%ld)\n", (long)child_pid);
+        } else if (rc == PERSIST_ERR_BUSY) {
+            snprintf(resp_buf, resp_size, "ERR background save already in progress\n");
+        } else {
+            snprintf(resp_buf, resp_size, "ERR background save failed\n");
         }
         return PROTO_CONTINUE;
     }

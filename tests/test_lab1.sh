@@ -2,9 +2,11 @@
 set -euo pipefail
 
 BIN="${1:-./bin/miniredis}"
+RDB_TMP="/tmp/miniredis_lab1_test.rdb"
+rm -f "$RDB_TMP"
 
 echo "=== [Lab 1 Test 1-6 + Optional 1 & 2] Functional Verification ==="
-ACTUAL=$(printf "SET name Alice\nGET name\nSET name Bob\nGET name\nGET unknown\nSET age 20\nSET city Beijing\nGET name\nGET age\nGET city\nUNKNOWN name\nSET\nGET\nSET description Hello World\nGET description\nDEL name\nGET name\nDEL not_exist\n   \nEXIT\n" | "$BIN")
+ACTUAL=$(printf "SET name Alice\nGET name\nSET name Bob\nGET name\nGET unknown\nSET age 20\nSET city Beijing\nGET name\nGET age\nGET city\nUNKNOWN name\nSET\nGET\nSET description Hello World\nGET description\nDEL name\nGET name\nDEL not_exist\n   \nEXIT\n" | "$BIN" --rdb "$RDB_TMP")
 
 EXPECTED=$(cat <<'EOF'
 OK
@@ -38,7 +40,8 @@ else
 fi
 
 echo "=== [Lab 1 Valgrind] Checking Memory Leaks (including rehash & DEL & updates) ==="
-python3 - <<'PY' | valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1 "$BIN" > /dev/null
+rm -f "$RDB_TMP"
+python3 - <<'PY' | valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1 "$BIN" --rdb "$RDB_TMP" > /dev/null
 for i in range(200):
     print(f"SET k_{i} v_{i}")
 for i in range(0, 200, 2):
@@ -49,4 +52,5 @@ for i in range(200):
     print(f"GET k_{i}")
 print("EXIT")
 PY
+rm -f "$RDB_TMP"
 echo "PASS: Valgrind reported 0 errors and 0 leaked bytes!"
