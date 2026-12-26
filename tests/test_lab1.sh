@@ -2,8 +2,9 @@
 set -euo pipefail
 
 BIN="${1:-./bin/miniredis}"
-RDB_TMP="/tmp/miniredis_lab1_test.rdb"
-rm -f "$RDB_TMP"
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+RDB_TMP="$WORKDIR/test.rdb"
 
 echo "=== [Lab 1 Test 1-6 + Optional 1 & 2] Functional Verification ==="
 ACTUAL=$(printf "SET name Alice\nGET name\nSET name Bob\nGET name\nGET unknown\nSET age 20\nSET city Beijing\nGET name\nGET age\nGET city\nUNKNOWN name\nSET\nGET\nSET description Hello World\nGET description\nDEL name\nGET name\nDEL not_exist\n   \nEXIT\n" | "$BIN" --rdb "$RDB_TMP")

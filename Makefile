@@ -42,8 +42,19 @@ test-lab2: cli dirs $(CORE_OBJS) $(BUILD_DIR)/test_cow.o
 	$(CC) $(CFLAGS) $(CORE_OBJS) $(BUILD_DIR)/test_cow.o -o $(COW_BIN) $(LDFLAGS)
 	bash tests/test_lab2.sh $(CLI_BIN) $(COW_BIN)
 
-test-lab3: server client
-	bash tests/test_lab3.sh $(SERVER_BIN) $(CLIENT_BIN)
+.PHONY: test-lab4
+test-lab4: server client
+	python3 tests/test_lab4.py $(SERVER_BIN)
+
+test-lab3: server client $(BUILD_DIR)/short_server $(BUILD_DIR)/short_client
+	bash tests/test_lab3.sh $(SERVER_BIN) $(CLIENT_BIN) $(BUILD_DIR)/short_server $(BUILD_DIR)/short_client
+
+# Test-only binaries exercise both endpoints with deterministic short I/O.
+$(BUILD_DIR)/short_server: $(SERVER_OBJS) $(BUILD_DIR)/main_server.o tests/short_io.c
+	$(CC) $(CFLAGS) $^ -Wl,--wrap=read,--wrap=write -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/short_client: $(BUILD_DIR)/client.o tests/short_io.c
+	$(CC) $(CFLAGS) $^ -Wl,--wrap=read,--wrap=write -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/%.o: src/%.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -69,7 +80,9 @@ clean:
 help:
 	@echo "Targets:"
 	@echo "  make cli     - Build local CLI program (Lab 1 & Lab 2) -> $(CLI_BIN)"
-	@echo "  make server  - Build TCP/epoll server  (Lab 3 & Lab 4) -> $(SERVER_BIN)"
+	@echo "  make server  - Build epoll TCP server -> $(SERVER_BIN)"
+	@echo "  make test-lab4 - Run concurrent LT and ET tests"
+	@echo "  make test-lab3 - Run TCP, persistence, short I/O and Valgrind tests"
 	@echo "  make client  - Build TCP client        (Lab 3 & Lab 4) -> $(CLIENT_BIN)"
 	@echo "  make all     - Build cli, server, and client"
 	@echo "  make clean   - Remove build/ and bin/"

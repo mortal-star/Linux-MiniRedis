@@ -1,9 +1,11 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -56,6 +58,7 @@ static int read_resp_line(LineReader *lr, char *out, size_t out_size) {
         }
 
         if (lr->len >= sizeof(lr->buf)) {
+            errno = EMSGSIZE;
             return -1;
         }
 
@@ -65,6 +68,10 @@ static int read_resp_line(LineReader *lr, char *out, size_t out_size) {
             continue;
         }
         if (n == 0) {
+            if (lr->len != 0) {
+                errno = EPROTO;
+                return -1;
+            }
             return 0; /* Server closed connection */
         }
         if (errno == EINTR) {
@@ -102,11 +109,13 @@ int main(int argc, char *argv[]) {
         ip = argv[1];
     }
     if (argc >= 3) {
-        port = atoi(argv[2]);
-    }
-    if (port <= 0 || port > 65535) {
-        fprintf(stderr, "Invalid port: %d\n", port);
-        return 1;
+        char *end;
+        long parsed = strtol(argv[2], &end, 10);
+        if (*end != '\0' || parsed < 1 || parsed > 65535) {
+            fprintf(stderr, "Invalid port: %s\n", argv[2]);
+            return 1;
+        }
+        port = (int)parsed;
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -131,6 +140,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN);
+    int result = 0;
     int interactive = isatty(STDIN_FILENO);
     if (interactive) {
         printf("Connected to MiniRedis server %s:%d\n", ip, port);
@@ -140,7 +151,7 @@ int main(int argc, char *argv[]) {
     lr.fd = fd;
     lr.len = 0;
 
-    char line[CLI_BUF_SIZE];
+    char line[CLI_BUF_SIZE + 1]; /* allow an entire 8192-byte frame plus NUL */
     char resp[CLI_BUF_SIZE];
     while (1) {
         if (interactive) {
@@ -179,27 +190,33 @@ int main(int argc, char *argv[]) {
 
         if (write_all_fd(fd, line, len) < 0) {
             perror("write");
+            result = 1;
             break;
         }
 
         int rc = read_resp_line(&lr, resp, sizeof(resp));
         if (rc == 0) {
             fprintf(stderr, "Server closed connection.\n");
+            result = 1;
             break;
         }
         if (rc < 0) {
             perror("read");
+            result = 1;
             break;
         }
 
         printf("%s\n", resp);
         fflush(stdout);
 
-        if (strcmp(resp, "Bye!") == 0) {
+        /* A GET may legitimately return the stored string "Bye!". */
+        const char *cmd = line + strspn(line, " ");
+        if (strcmp(resp, "Bye!") == 0 &&
+            (strncasecmp(cmd, "EXIT", 4) == 0 || strncasecmp(cmd, "QUIT", 4) == 0)) {
             break;
         }
     }
 
     close(fd);
-    return 0;
+    return result;
 }

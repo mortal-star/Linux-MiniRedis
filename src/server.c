@@ -6,12 +6,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
-#include <poll.h>
+#include <sys/epoll.h>
+#include <fcntl.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
+#include <stdint.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -49,28 +51,6 @@ static void format_server_stats(char *buf, size_t size) {
              g_stats.success_requests,
              g_stats.failed_requests,
              kv_count());
-}
-
-/* Write all `len` bytes to socket, handling partial writes and EINTR */
-static int sock_write_all(int fd, const char *buf, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = write(fd, buf + sent, len - sent);
-        if (n < 0) {
-            if (errno == EINTR) {
-                if (g_stop_requested) {
-                    return -1;
-                }
-                continue;
-            }
-            return -1;
-        }
-        if (n == 0) {
-            return -1;
-        }
-        sent += (size_t)n;
-    }
-    return 0;
 }
 
 static void maintain_background_tasks(const ServerConfig *cfg, time_t *last_save) {
@@ -142,167 +122,216 @@ int server_start(const char *ip, int port) {
     return fd;
 }
 
-static void handle_client_sequential(int client_fd, const ServerConfig *cfg, time_t *last_save) {
-    if (cfg != NULL && cfg->idle_timeout_sec > 0) {
-        struct timeval tv;
-        tv.tv_sec = cfg->idle_timeout_sec;
-        tv.tv_usec = 0;
-        if (setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-            perror("[Server] setsockopt(SO_RCVTIMEO)");
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+typedef struct Client {
+    int fd, closing;
+    int64_t activity;
+    char in[SRV_LINE_BUF_SIZE], out[2 * SRV_RESP_BUF_SIZE];
+    size_t used, sent, end;
+    struct Client *prev, *next;
+} Client;
+
+typedef struct {
+    int epfd, listener;
+    uint32_t mode;
+    Client *head;
+} Loop;
+
+/* The inherited epoll instance is shared: never EPOLL_CTL_DEL in the child. */
+static void close_inherited_network(void *context) {
+    Loop *loop = context;
+    close(loop->epfd);
+    close(loop->listener);
+    while (loop->head) {
+        Client *c = loop->head;
+        loop->head = c->next;
+        close(c->fd);
+        free(c);
+    }
+}
+
+static int nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void disconnect_client(Loop *loop, Client *c) {
+    epoll_ctl(loop->epfd, EPOLL_CTL_DEL, c->fd, NULL);
+    close(c->fd);
+    if (c->next) c->next->prev = c->prev;
+    if (c->prev) c->prev->next = c->next;
+    else loop->head = c->next;
+    free(c);
+    g_stats.active_connections--;
+    g_stats.total_disconnects++;
+}
+
+static int accept_clients(Loop *loop, int listener) {
+    while (!g_stop_requested) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            perror("accept");
+            return -1;
+        }
+        Client *c = calloc(1, sizeof(*c));
+        struct epoll_event ev = {.events = EPOLLIN | loop->mode, .data.ptr = c};
+        if (!c || nonblock(fd) < 0 || epoll_ctl(loop->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+            perror("register client");
+            close(fd);
+            free(c);
+            continue;
+        }
+        c->fd = fd;
+        c->activity = monotonic_ms();
+        c->next = loop->head;
+        if (c->next) c->next->prev = c;
+        loop->head = c;
+        g_stats.active_connections++;
+        g_stats.total_connections++;
+    }
+    return 0;
+}
+
+/* Leave space for a whole reply before executing any command. */
+static int collect_requests(Client *c) {
+    while (sizeof(c->out) - c->end >= SRV_RESP_BUF_SIZE && !c->closing) {
+        char *nl = memchr(c->in, '\n', c->used);
+        if (nl || c->used == sizeof(c->in)) {
+            char *reply = c->out + c->end;
+            int status;
+            if (!nl) {
+                strcpy(reply, "ERR request line too long\n");
+                status = PROTO_ERROR;
+                c->closing = 1;
+            } else {
+                size_t len = (size_t)(nl - c->in);
+                *nl = '\0';
+                status = protocol_execute_request(c->in, len, reply, SRV_RESP_BUF_SIZE);
+                c->used -= len + 1;
+                memmove(c->in, nl + 1, c->used);
+                if (status == PROTO_EXIT) c->closing = 1;
+            }
+            c->end += strlen(reply);
+            g_stats.total_requests++;
+            if (status == PROTO_ERROR) g_stats.failed_requests++;
+            else g_stats.success_requests++;
+            continue;
+        }
+        ssize_t n = read(c->fd, c->in + c->used, sizeof(c->in) - c->used);
+        if (n > 0) {
+            c->used += (size_t)n;
+            c->activity = monotonic_ms();
+        } else if (n == 0) {
+            c->closing = 1; /* FIN: send queued replies before close */
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else if (errno != EINTR) {
+            return -1;
         }
     }
+    return 0;
+}
 
-    char rbuf[SRV_LINE_BUF_SIZE];
-    char line[SRV_LINE_BUF_SIZE];
-    char resp[SRV_RESP_BUF_SIZE];
-    size_t rlen = 0;
-
-    while (!g_stop_requested) {
-        maintain_background_tasks(cfg, last_save);
-
-        /* Process all complete '\n'-delimited frames currently in rbuf */
-        int should_close = 0;
-        for (;;) {
-            char *nl = (char *)memchr(rbuf, '\n', rlen);
-            if (nl == NULL) {
-                break;
-            }
-            size_t frame_len = (size_t)(nl - rbuf);
-            memcpy(line, rbuf, frame_len);
-            line[frame_len] = '\0';
-
-            size_t consumed = frame_len + 1;
-            size_t remaining = rlen - consumed;
-            if (remaining > 0) {
-                memmove(rbuf, rbuf + consumed, remaining);
-            }
-            rlen = remaining;
-
-            int status = protocol_execute_line(line, resp, sizeof(resp));
-            if (resp[0] != '\0') {
-                g_stats.total_requests++;
-                if (strncmp(resp, "ERR ", 4) == 0) {
-                    g_stats.failed_requests++;
-                } else {
-                    g_stats.success_requests++;
-                }
-                if (sock_write_all(client_fd, resp, strlen(resp)) < 0) {
-                    should_close = 1;
-                    break;
-                }
-            }
-            if (status == PROTO_EXIT) {
-                should_close = 1;
-                break;
+static int service_client(Loop *loop, Client *c, uint32_t events) {
+    if (events & EPOLLERR) return -1;
+    if (events & EPOLLOUT) {
+        while (c->sent < c->end) {
+            ssize_t n = write(c->fd, c->out + c->sent, c->end - c->sent);
+            if (n > 0) {
+                c->sent += (size_t)n;
+                c->activity = monotonic_ms();
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                return 0; /* EPOLLOUT remains armed */
+            } else {
+                return -1;
             }
         }
-        if (should_close) {
-            break;
-        }
+        c->sent = c->end = 0;
+    }
+    /* Resume buffered input immediately: ET may have no further read edge.
+       Pause reads during backpressure, rearm MOD even for consecutive writes. */
+    if (collect_requests(c) < 0) return -1;
+    if (!c->end && c->closing) return -1;
+    struct epoll_event ev = {
+        .events = loop->mode | (c->end ? EPOLLOUT : EPOLLIN), .data.ptr = c
+    };
+    return epoll_ctl(loop->epfd, EPOLL_CTL_MOD, c->fd, &ev);
+}
 
-        if (rlen >= sizeof(rbuf)) {
-            const char *err = "ERR request line too long\n";
-            g_stats.total_requests++;
-            g_stats.failed_requests++;
-            sock_write_all(client_fd, err, strlen(err));
-            break;
+static void expire_idle(Loop *loop, int seconds) {
+    int64_t now = monotonic_ms();
+    for (Client *c = loop->head, *next; c; c = next) {
+        next = c->next;
+        if (now - c->activity < (int64_t)seconds * 1000) continue;
+        if (!c->end) {
+            strcpy(c->out, "ERR connection idle timeout\n");
+            c->end = strlen(c->out);
+            c->closing = 1;
+            c->activity = now;
+            struct epoll_event ev = {.events = EPOLLOUT | loop->mode, .data.ptr = c};
+            if (epoll_ctl(loop->epfd, EPOLL_CTL_MOD, c->fd, &ev) == 0) continue;
         }
-
-        ssize_t n = read(client_fd, rbuf + rlen, sizeof(rbuf) - rlen);
-        if (n > 0) {
-            rlen += (size_t)n;
-            continue;
-        }
-        if (n == 0) {
-            /* Clean peer shutdown */
-            break;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            const char *msg = "ERR connection idle timeout\n";
-            sock_write_all(client_fd, msg, strlen(msg));
-            fprintf(stderr, "[Server] client fd=%d timed out after %ds idle.\n",
-                    client_fd, cfg ? cfg->idle_timeout_sec : 0);
-            break;
-        }
-        perror("[Server] read");
-        break;
+        disconnect_client(loop, c);
     }
 }
 
 int server_run(int server_fd, const ServerConfig *cfg) {
-    if (server_fd < 0) {
-        return -1;
-    }
-
     memset(&g_stats, 0, sizeof(g_stats));
     g_stop_requested = 0;
     install_signal_handlers();
     protocol_set_stats_cb(format_server_stats);
-
     time_t last_save = time(NULL);
-
-    while (!g_stop_requested) {
-        maintain_background_tasks(cfg, &last_save);
-
-        struct pollfd pfd;
-        pfd.fd = server_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        int pr = poll(&pfd, 1, 500);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("[Server] poll");
-            return -1;
-        }
-        if (pr == 0) {
-            continue;
-        }
-
-        struct sockaddr_in cli_addr;
-        socklen_t cli_len = sizeof(cli_addr);
-        int client_fd = accept(server_fd, (struct sockaddr *)&cli_addr, &cli_len);
-        if (client_fd < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("[Server] accept");
-            continue;
-        }
-
-        char cli_ip[INET_ADDRSTRLEN] = "unknown";
-        inet_ntop(AF_INET, &cli_addr.sin_addr, cli_ip, sizeof(cli_ip));
-        printf("[Server] Client connected: %s:%u (fd=%d)\n",
-               cli_ip, ntohs(cli_addr.sin_port), client_fd);
-        fflush(stdout);
-
-        g_stats.total_connections++;
-        g_stats.active_connections++;
-
-        handle_client_sequential(client_fd, cfg, &last_save);
-
-        close(client_fd);
-        g_stats.active_connections--;
-        g_stats.total_disconnects++;
-        printf("[Server] Client disconnected: %s:%u (fd=%d)\n",
-               cli_ip, ntohs(cli_addr.sin_port), client_fd);
-        fflush(stdout);
-
-        maintain_background_tasks(cfg, &last_save);
+    Loop loop = {.epfd = epoll_create1(EPOLL_CLOEXEC), .listener = server_fd,
+                 .mode = cfg && cfg->use_edge_trigger ? EPOLLET : 0};
+    struct epoll_event listener = {.events = EPOLLIN | loop.mode, .data.ptr = NULL};
+    if (loop.epfd < 0 || nonblock(server_fd) < 0 ||
+        epoll_ctl(loop.epfd, EPOLL_CTL_ADD, server_fd, &listener) < 0) {
+        perror("epoll setup");
+        if (loop.epfd >= 0) close(loop.epfd);
+        return -1;
     }
-
-    return 0;
+    persistence_set_child_cleanup(close_inherited_network, &loop);
+    struct epoll_event events[64];
+    int result = 0;
+    int64_t next_tick = monotonic_ms();
+    while (!g_stop_requested && !result) {
+        int n = epoll_wait(loop.epfd, events, 64, 100);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            perror("epoll_wait");
+            result = -1;
+            break;
+        }
+        for (int i = 0; i < n; ++i) {
+            Client *c = events[i].data.ptr;
+            if (!c) result = accept_clients(&loop, server_fd);
+            else if (service_client(&loop, c, events[i].events) < 0)
+                disconnect_client(&loop, c);
+        }
+        /* Expire only after dispatch: no stale pointers in this event batch. */
+        if (monotonic_ms() >= next_tick) {
+            maintain_background_tasks(cfg, &last_save);
+            if (cfg && cfg->idle_timeout_sec > 0) expire_idle(&loop, cfg->idle_timeout_sec);
+            next_tick = monotonic_ms() + 100;
+        }
+    }
+    persistence_set_child_cleanup(NULL, NULL);
+    while (loop.head) disconnect_client(&loop, loop.head);
+    close(loop.epfd);
+    return result;
 }
 
 void server_stop(int server_fd) {
-    if (server_fd >= 0) {
-        close(server_fd);
-    }
+    if (server_fd >= 0) close(server_fd);
 }
 
 const ServerStats *server_get_stats(void) {

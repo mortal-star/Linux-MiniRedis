@@ -4,9 +4,8 @@ set -euo pipefail
 BIN="${1:-./bin/miniredis}"
 COW_BIN="${2:-./bin/test_cow}"
 
-WORKDIR="/tmp/miniredis_lab2_test"
-rm -rf "$WORKDIR"
-mkdir -p "$WORKDIR"
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
 
 RDB="$WORKDIR/dump.rdb"
 AOF="$WORKDIR/appendonly.aof"
@@ -101,6 +100,26 @@ if [ "$OUT" != "$EXPECTED" ]; then
     exit 1
 fi
 echo "PASS Optional 1 & 2: RDB+AOF hybrid recovery + crash-truncated AOF tail ignored!"
+printf "SET next ok\nEXIT\n" | "$BIN" --rdb "$RDB" --aof-file "$AOF" >/dev/null
+OUT=$(printf "GET broken_key\nGET next\nEXIT\n" | "$BIN" --rdb "$RDB" --aof-file "$AOF")
+test "$OUT" = "$(printf '(nil)\nok\nBye!\n')"
+cp "$AOF" "$WORKDIR/wrong.aof"
+printf X | dd of="$WORKDIR/wrong.aof" bs=1 seek=5 conv=notrunc status=none
+if "$BIN" --rdb "$RDB" --aof-file "$WORKDIR/wrong.aof" </dev/null 2>"$WORKDIR/mismatch.log"; then
+    echo "FAIL: mismatched AOF accepted"
+    exit 1
+fi
+grep -q 'checkpoint mismatch' "$WORKDIR/mismatch.log"
+echo "PASS: second restart after torn AOF, checkpoint mismatch rejected"
+if "$BIN" --rdb "$RDB" --aof-file "$RDB.tmp" </dev/null 2>/dev/null; then
+    echo "FAIL: AOF and snapshot temporary file must be different"
+    exit 1
+fi
+printf 'SET phase before\nSAVE\nSET phase after\nEXIT\n' | \
+    "$BIN" --rdb "$RDB" --aof-file "$AOF" >/dev/null
+test "$(printf 'GET phase\n' | "$BIN" --rdb "$RDB")" = before
+test "$(printf 'GET phase\n' | "$BIN" --rdb "$RDB" --aof-file "$AOF")" = after
+echo "PASS: fork checkpoint separates pending writes from snapshot, conflicting paths rejected"
 
 echo "=== [Lab 2 Optional 3] Auto-Snapshot (--autosave 1) ==="
 rm -f "$RDB"
@@ -134,5 +153,3 @@ printf "GET v1\nGET v2\nGET v3\nEXIT\n" | \
     valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1 \
     "$BIN" --rdb "$RDB" --aof --aof-file "$AOF" > /dev/null
 echo "PASS Valgrind: 0 errors, 0 leaked bytes across Save, Fork, RDB Load, and AOF Replay!"
-
-rm -rf "$WORKDIR"

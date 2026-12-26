@@ -15,6 +15,7 @@
 #define RDB_MAGIC        "MINIRDB2"
 #define RDB_MAGIC_LEN    8
 #define RDB_VERSION      1U
+#define RDB_WITH_AOF     2U
 #define RDB_HEADER_LEN   16
 #define RDB_FOOTER_LEN   8
 #define RDB_MAX_KEY_LEN  (64U * 1024U)
@@ -23,8 +24,19 @@
 static char g_rdb_path[512] = MINIREDIS_DEFAULT_RDB;
 static char g_aof_path[512] = MINIREDIS_DEFAULT_AOF;
 static int g_aof_enabled = 0;
+/* Captured by fork together with the keys. v1 snapshots have no checkpoint. */
+static uint64_t aof_bytes, incomplete_bytes;
+static uint32_t aof_crc;
 static pid_t g_bgsave_pid = -1;
 static unsigned long g_dirty_changes = 0;
+static unsigned long g_snapshot_changes = 0;
+static void (*child_cleanup)(void *);
+static void *child_context;
+
+void persistence_set_child_cleanup(void (*cleanup)(void *), void *ctx) {
+    child_cleanup = cleanup;
+    child_context = ctx;
+}
 
 void persistence_configure(const char *rdb_path, const char *aof_path, int aof_enabled) {
     if (rdb_path != NULL && rdb_path[0] != '\0') {
@@ -212,7 +224,7 @@ int kv_save(const char *filename) {
 
     uint8_t header[RDB_HEADER_LEN];
     memcpy(header, RDB_MAGIC, RDB_MAGIC_LEN);
-    put_u32_le(header + 8, RDB_VERSION);
+    put_u32_le(header + 8, g_aof_enabled ? RDB_WITH_AOF : RDB_VERSION);
     put_u32_le(header + 12, (uint32_t)total_count);
 
     if (write_all(fd, header, sizeof(header)) < 0) {
@@ -227,6 +239,19 @@ int kv_save(const char *filename) {
     ctx.crc = crc32_update(0U, header, sizeof(header));
     ctx.bytes_written = sizeof(header);
     ctx.records_written = 0;
+    if (g_aof_enabled) {
+        uint8_t checkpoint[12];
+        put_u32_le(checkpoint, (uint32_t)aof_bytes);
+        put_u32_le(checkpoint + 4, (uint32_t)(aof_bytes >> 32));
+        put_u32_le(checkpoint + 8, aof_crc);
+        if (write_all(fd, checkpoint, sizeof(checkpoint)) < 0) {
+            close(fd);
+            unlink(tmp_path);
+            return PERSIST_ERR_IO;
+        }
+        ctx.crc = crc32_update(ctx.crc, checkpoint, sizeof(checkpoint));
+        ctx.bytes_written += sizeof(checkpoint);
+    }
 
     if (kv_foreach(save_entry_cb, &ctx) != 0 || ctx.records_written != (uint32_t)total_count) {
         fprintf(stderr, "[RDB] write records to %s failed\n", tmp_path);
@@ -235,6 +260,11 @@ int kv_save(const char *filename) {
         return PERSIST_ERR_IO;
     }
 
+    if (ctx.bytes_written > UINT32_MAX - RDB_FOOTER_LEN) {
+        close(fd);
+        unlink(tmp_path);
+        return PERSIST_ERR_FORMAT;
+    }
     uint32_t total_file_bytes = (uint32_t)(ctx.bytes_written + RDB_FOOTER_LEN);
     uint8_t footer[RDB_FOOTER_LEN];
     put_u32_le(footer, ctx.crc);
@@ -271,6 +301,7 @@ int kv_save(const char *filename) {
 }
 
 int kv_load(const char *filename) {
+    aof_bytes = incomplete_bytes = aof_crc = 0;
     if (filename == NULL || filename[0] == '\0') {
         return PERSIST_ERR_IO;
     }
@@ -301,7 +332,7 @@ int kv_load(const char *filename) {
 
     uint32_t version = get_u32_le(header + 8);
     uint32_t count = get_u32_le(header + 12);
-    if (version != RDB_VERSION) {
+    if (version != RDB_VERSION && version != RDB_WITH_AOF) {
         fprintf(stderr, "[RDB] unsupported version %u in %s\n", version, filename);
         close(fd);
         return PERSIST_ERR_FORMAT;
@@ -310,6 +341,15 @@ int kv_load(const char *filename) {
     uint32_t crc = crc32_update(0U, header, sizeof(header));
     uint64_t bytes_read = sizeof(header);
     int err = PERSIST_OK;
+    uint8_t checkpoint[12] = {0};
+    if (version == RDB_WITH_AOF) {
+        if (read_exact(fd, checkpoint, sizeof(checkpoint)) != 0) {
+            close(fd);
+            return PERSIST_ERR_FORMAT;
+        }
+        crc = crc32_update(crc, checkpoint, sizeof(checkpoint));
+        bytes_read += sizeof(checkpoint);
+    }
 
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t lens[8];
@@ -387,6 +427,9 @@ int kv_load(const char *filename) {
     close(fd);
     if (err != PERSIST_OK) {
         kv_free();
+    } else {
+        aof_bytes = get_u32_le(checkpoint) | ((uint64_t)get_u32_le(checkpoint + 4) << 32);
+        aof_crc = get_u32_le(checkpoint + 8);
     }
     return err;
 }
@@ -414,6 +457,7 @@ int kv_bgsave(const char *filename, pid_t *out_pid) {
     }
 
     if (pid == 0) {
+        if (child_cleanup) child_cleanup(child_context);
         /* Child reads COW snapshot of memory; free before _exit for clean Valgrind */
         int rc = kv_save(filename);
         kv_free();
@@ -421,6 +465,8 @@ int kv_bgsave(const char *filename, pid_t *out_pid) {
     }
 
     g_bgsave_pid = pid;
+    /* A successful save covers only writes made before fork(). */
+    g_snapshot_changes = g_dirty_changes;
     if (out_pid != NULL) {
         *out_pid = pid;
     }
@@ -448,7 +494,7 @@ int kv_reap_bgsave(int *out_exit_code) {
     g_bgsave_pid = -1;
     int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (exit_code == 0) {
-        g_dirty_changes = 0;
+        g_dirty_changes -= g_snapshot_changes;
     }
     if (out_exit_code != NULL) {
         *out_exit_code = exit_code;
@@ -473,7 +519,7 @@ int kv_wait_bgsave(int *out_exit_code) {
     }
     int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (exit_code == 0) {
-        g_dirty_changes = 0;
+        g_dirty_changes -= g_snapshot_changes;
     }
     if (out_exit_code != NULL) {
         *out_exit_code = exit_code;
@@ -493,11 +539,23 @@ static int aof_append_line(const char *filename, const char *line, size_t len) {
         fprintf(stderr, "[AOF] open %s failed: %s\n", filename, strerror(errno));
         return PERSIST_ERR_IO;
     }
-    int rc = write_all(fd, line, len);
-    if (close(fd) < 0 || rc < 0) {
+    /* Only repair an observed crash tail when a new write actually arrives. */
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_size != aof_bytes + incomplete_bytes ||
+        (incomplete_bytes && ftruncate(fd, (off_t)aof_bytes) < 0)) {
+        close(fd);
         return PERSIST_ERR_IO;
     }
-    return PERSIST_OK;
+    incomplete_bytes = 0;
+    if (write_all(fd, line, len) < 0) {
+        (void)ftruncate(fd, (off_t)aof_bytes);
+        close(fd);
+        return PERSIST_ERR_IO;
+    }
+    aof_bytes += len;
+    aof_crc = crc32_update(aof_crc, line, len);
+    return close(fd) == 0 ? PERSIST_OK : PERSIST_ERR_IO;
 }
 
 int aof_append_set(const char *filename, const char *key, const char *value) {
@@ -585,76 +643,71 @@ static int aof_replay_line(char *line) {
 }
 
 int aof_load(const char *filename) {
-    if (filename == NULL || filename[0] == '\0') {
-        return PERSIST_ERR_IO;
-    }
-
+    if (!filename || !*filename) return PERSIST_ERR_IO;
     int fd = open(filename, O_RDONLY);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            return PERSIST_OK;
-        }
-        fprintf(stderr, "[AOF] failed to open %s: %s\n", filename, strerror(errno));
-        return PERSIST_ERR_IO;
-    }
+    if (fd < 0) return errno == ENOENT && !aof_bytes ? PERSIST_OK : PERSIST_ERR_IO;
 
-    size_t cap = 4096;
-    size_t used = 0;
-    char *buf = (char *)malloc(cap);
-    if (buf == NULL) {
-        close(fd);
-        return PERSIST_ERR_IO;
-    }
-
-    for (;;) {
-        if (used + 1024 >= cap) {
-            size_t new_cap = cap * 2;
-            char *nb = (char *)realloc(buf, new_cap);
-            if (nb == NULL) {
-                free(buf);
-                close(fd);
-                return PERSIST_ERR_IO;
-            }
-            buf = nb;
-            cap = new_cap;
-        }
-        ssize_t n = read(fd, buf + used, cap - used - 1);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            free(buf);
+    /* Verify the snapshot belongs to this log before skipping its prefix. */
+    char buf[8192];
+    uint32_t crc = 0;
+    for (uint64_t left = aof_bytes; left; ) {
+        size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+        if (read_exact(fd, buf, n) != 0) {
             close(fd);
-            return PERSIST_ERR_IO;
+            return PERSIST_ERR_FORMAT;
         }
-        if (n == 0) {
+        crc = crc32_update(crc, buf, n);
+        left -= n;
+    }
+    if (crc != aof_crc) {
+        fprintf(stderr, "[AOF] checkpoint mismatch in %s\n", filename);
+        close(fd);
+        return PERSIST_ERR_CHECKSUM;
+    }
+
+    size_t used = 0;
+    int rc = PERSIST_OK;
+    for (;;) {
+        ssize_t n = read(fd, buf + used, sizeof(buf) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            rc = PERSIST_ERR_IO;
+            break;
+        }
+        if (!n) {
+            /* Only a prefix of a supported command can be a torn record. */
+            size_t check = used < 4 ? used : 4;
+            if (memchr(buf, '\0', used) ||
+                (memcmp(buf, "SET ", check) && memcmp(buf, "DEL ", check))) {
+                rc = PERSIST_ERR_FORMAT;
+                break;
+            }
+            incomplete_bytes = used;
+            if (used) fprintf(stderr, "[AOF] ignoring incomplete trailing record (%zu bytes)\n", used);
             break;
         }
         used += (size_t)n;
-    }
-    close(fd);
-    buf[used] = '\0';
-
-    size_t pos = 0;
-    size_t replayed = 0;
-    while (pos < used) {
-        char *nl = (char *)memchr(buf + pos, '\n', used - pos);
-        if (nl == NULL) {
-            /* Incomplete trailing record without newline: safely ignore */
-            fprintf(stderr, "[AOF] ignoring incomplete trailing record (%zu bytes)\n",
-                    used - pos);
+        size_t pos = 0;
+        char *nl;
+        while ((nl = memchr(buf + pos, '\n', used - pos))) {
+            size_t len = (size_t)(nl - (buf + pos)) + 1;
+            crc = crc32_update(crc, buf + pos, len);
+            *nl = '\0';
+            if (memchr(buf + pos, '\0', len - 1) || aof_replay_line(buf + pos) != 0) {
+                rc = PERSIST_ERR_FORMAT;
+                break;
+            }
+            aof_bytes += len;
+            aof_crc = crc;
+            pos += len;
+        }
+        if (rc != PERSIST_OK || (!pos && used == sizeof(buf))) {
+            rc = PERSIST_ERR_FORMAT;
             break;
         }
-        *nl = '\0';
-        if (aof_replay_line(buf + pos) == 0) {
-            replayed++;
-        } else {
-            fprintf(stderr, "[AOF] skipping malformed record in %s\n", filename);
-        }
-        pos = (size_t)(nl - buf) + 1;
+        used -= pos;
+        memmove(buf, buf + pos, used);
     }
-
-    free(buf);
-    (void)replayed;
-    return PERSIST_OK;
+    if (close(fd) < 0) return PERSIST_ERR_IO;
+    return rc;
 }

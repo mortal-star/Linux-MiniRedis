@@ -48,6 +48,8 @@ int main(int argc, char *argv[]) {
         assert(kv_set(kbuf, vbuf) == KV_OK);
     }
 
+    puts("=== Before fork ===");
+    print_proc_smaps_summary("Parent", getpid());
     int p2c[2]; /* parent -> child: tell child when parent has finished mutating */
     int c2p[2]; /* child -> parent: tell parent child has started and paused before kv_save */
     assert(pipe(p2c) == 0);
@@ -114,8 +116,13 @@ int main(int argc, char *argv[]) {
     assert(kv_load(rdb_path) == PERSIST_OK);
     assert(kv_get("name", out, sizeof(out)) == KV_OK);
     assert(strcmp(out, "Alice") == 0);
-    assert(kv_get("cow_key_00042", out, sizeof(out)) == KV_OK);
-    assert(strncmp(out, "initial_payload_", 16) == 0);
+    assert(kv_count() == (size_t)N + 1);
+    for (int i = 0; i < N; ++i) {
+        snprintf(kbuf, sizeof(kbuf), "cow_key_%05d", i);
+        snprintf(vbuf, sizeof(vbuf), "initial_payload_%05d_padding_for_cow_pages", i);
+        assert(kv_get(kbuf, out, sizeof(out)) == KV_OK);
+        assert(strcmp(out, vbuf) == 0);
+    }
 
     kv_free();
     unlink(rdb_path);

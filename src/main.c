@@ -6,6 +6,7 @@
 #endif
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,8 +82,9 @@ static int run_cli(int autosave_sec) {
     if (persistence_is_aof_enabled()) {
         int aof_rc = aof_load(persistence_get_aof_path());
         if (aof_rc != PERSIST_OK) {
-            fprintf(stderr, "Warning: failed to replay AOF %s (code=%d).\n",
+            fprintf(stderr, "Failed to replay AOF %s (code=%d).\n",
                     persistence_get_aof_path(), aof_rc);
+            return 1;
         }
     }
 
@@ -158,8 +160,8 @@ static void print_usage(const char *prog) {
 #ifdef MINIREDIS_MODE_SERVER
            "  --ip <addr>        Bind IP address (default: 0.0.0.0)\n"
            "  --port <port>      Listen TCP port (default: 6379)\n"
-           "  --timeout <sec>    Idle client read timeout in seconds (default: 0, disabled)\n"
-           "  --et               Use epoll edge-triggered mode (Lab 4)\n"
+           "  --timeout <sec>    Idle client timeout in seconds (default: 0, disabled)\n"
+           "  --et               Use edge-triggered epoll (default: level-triggered)\n"
 #endif
            "  --rdb <path>       Snapshot file path (default: %s)\n"
            "  --aof              Enable AOF incremental logging & hybrid recovery\n"
@@ -190,16 +192,36 @@ int main(int argc, char *argv[]) {
             aof_path = argv[++i];
             aof_enabled = 1;
         } else if (strcmp(argv[i], "--autosave") == 0 && i + 1 < argc) {
-            autosave_sec = atoi(argv[++i]);
+            char *end;
+            errno = 0;
+            long parsed = strtol(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end != '\0' || parsed < 0 || parsed > INT_MAX) {
+                fprintf(stderr, "Invalid autosave interval: %s\n", argv[i]);
+                return 1;
+            }
+            autosave_sec = (int)parsed;
 #ifdef MINIREDIS_MODE_SERVER
         } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
             bind_ip = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            port = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
-            idle_timeout_sec = atoi(argv[++i]);
+            char *end;
+            long parsed = strtol(argv[++i], &end, 10);
+            if (*end != '\0' || parsed < 1 || parsed > 65535) {
+                fprintf(stderr, "Invalid port: %s\n", argv[i]);
+                return 1;
+            }
+            port = (int)parsed;
         } else if (strcmp(argv[i], "--et") == 0) {
             use_et = 1;
+        } else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
+            char *end;
+            errno = 0;
+            long parsed = strtol(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end != '\0' || parsed < 0 || parsed > INT_MAX) {
+                fprintf(stderr, "Invalid timeout: %s\n", argv[i]);
+                return 1;
+            }
+            idle_timeout_sec = (int)parsed;
 #endif
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -211,6 +233,14 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    char temp_path[512 + sizeof(".tmp")];
+    snprintf(temp_path, sizeof(temp_path), "%s.tmp", rdb_path);
+    if (!*rdb_path || strlen(rdb_path) >= 512 ||
+        (aof_enabled && (!*aof_path || strlen(aof_path) >= 512 ||
+                         strcmp(rdb_path, aof_path) == 0 || strcmp(temp_path, aof_path) == 0))) {
+        fprintf(stderr, "Invalid or conflicting persistence paths\n");
+        return 1;
+    }
     persistence_configure(rdb_path, aof_path, aof_enabled);
 
 #ifdef MINIREDIS_MODE_SERVER
@@ -223,7 +253,9 @@ int main(int argc, char *argv[]) {
     if (aof_enabled) {
         int aof_rc = aof_load(aof_path);
         if (aof_rc != PERSIST_OK) {
-            fprintf(stderr, "Warning: failed to replay AOF %s (code=%d).\n", aof_path, aof_rc);
+            fprintf(stderr, "Failed to replay AOF %s (code=%d).\n", aof_path, aof_rc);
+            kv_free();
+            return 1;
         }
     }
     printf("Database loaded (%zu records).\n", kv_count());
@@ -234,7 +266,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    printf("MiniRedis server started.\n");
+    printf("MiniRedis server started (epoll %s).\n", use_et ? "ET" : "LT");
     printf("Listening on %s:%d.\n", bind_ip, port);
     printf("Waiting for client connections...\n");
     fflush(stdout);
@@ -248,12 +280,21 @@ int main(int argc, char *argv[]) {
     cfg.rdb_path = rdb_path;
     cfg.aof_path = aof_path;
 
-    server_run(server_fd, &cfg);
+    int rc = server_run(server_fd, &cfg);
     server_stop(server_fd);
     kv_wait_bgsave(NULL);
+    if (rc < 0) {
+        kv_free();
+        return 1;
+    }
     printf("MiniRedis server stopped cleanly.\n");
 #else
-    run_cli(autosave_sec);
+    /* poll must not miss complete lines already prefetched by stdio. */
+    if (autosave_sec > 0) setvbuf(stdin, NULL, _IONBF, 0);
+    if (run_cli(autosave_sec) != 0) {
+        kv_free();
+        return 1;
+    }
 #endif
 
     kv_free();

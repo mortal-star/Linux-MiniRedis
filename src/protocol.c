@@ -40,19 +40,23 @@ static const char *read_token(const char *p, char *out, size_t out_size, int *tr
     return p;
 }
 
-int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
+static int execute_line(const char *line, char *resp_buf, size_t resp_size, int network) {
     if (resp_buf == NULL || resp_size == 0) {
-        return PROTO_CONTINUE;
+        return PROTO_ERROR;
     }
     resp_buf[0] = '\0';
 
     if (line == NULL) {
         snprintf(resp_buf, resp_size, "ERR invalid input\n");
-        return PROTO_CONTINUE;
+        return PROTO_ERROR;
     }
 
     const char *p = skip_ws(line);
     if (*p == '\0') {
+        if (network) {
+            snprintf(resp_buf, resp_size, "ERR empty request\n");
+            return PROTO_ERROR;
+        }
         return PROTO_CONTINUE;
     }
 
@@ -61,7 +65,7 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
     p = read_token(p, cmd, sizeof(cmd), &cmd_trunc);
     if (cmd_trunc) {
         snprintf(resp_buf, resp_size, "ERR unknown command\n");
-        return PROTO_CONTINUE;
+        return PROTO_ERROR;
     }
 
     if (strcasecmp(cmd, "SET") == 0) {
@@ -70,18 +74,18 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         p = read_token(p, key, sizeof(key), &key_trunc);
         if (key[0] == '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         if (key_trunc) {
             snprintf(resp_buf, resp_size, "ERR key too long\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
 
-        /* Remaining non-empty portion (allowing spaces inside Value) */
+        /* Only the local CLI accepts a multi-word value (Lab 1 extension). */
         const char *val_start = skip_ws(p);
         if (*val_start == '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
 
         const char *val_end = val_start + strlen(val_start);
@@ -92,9 +96,9 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         }
 
         size_t val_len = (size_t)(val_end - val_start);
-        if (val_len == 0) {
+        if (val_len == 0 || (network && memchr(val_start, ' ', val_len))) {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'SET' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
 
         char stack_val[PROTO_STACK_VAL];
@@ -103,7 +107,7 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
             val = (char *)malloc(val_len + 1);
             if (val == NULL) {
                 snprintf(resp_buf, resp_size, "ERR out of memory\n");
-                return PROTO_CONTINUE;
+                return PROTO_ERROR;
             }
         }
         memcpy(val, val_start, val_len);
@@ -114,7 +118,9 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
             persistence_note_write();
             if (persistence_is_aof_enabled()) {
                 if (aof_append_set(persistence_get_aof_path(), key, val) != PERSIST_OK) {
-                    fprintf(stderr, "[AOF] warning: failed to append SET %s\n", key);
+                    if (val != stack_val) free(val);
+                    snprintf(resp_buf, resp_size, "ERR SET applied in memory but AOF append failed\n");
+                    return PROTO_ERROR;
                 }
             }
         }
@@ -129,7 +135,7 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         } else {
             snprintf(resp_buf, resp_size, "ERR set failed\n");
         }
-        return PROTO_CONTINUE;
+        return rc == KV_OK ? PROTO_CONTINUE : PROTO_ERROR;
     }
 
     if (strcasecmp(cmd, "GET") == 0) {
@@ -138,11 +144,11 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         p = read_token(p, key, sizeof(key), &key_trunc);
         if (key[0] == '\0' || *skip_ws(p) != '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'GET' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         if (key_trunc) {
             snprintf(resp_buf, resp_size, "ERR key too long\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
 
         char val_buf[8192];
@@ -151,6 +157,7 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
             int written = snprintf(resp_buf, resp_size, "%s\n", val_buf);
             if (written < 0 || (size_t)written >= resp_size) {
                 snprintf(resp_buf, resp_size, "ERR value too large for response\n");
+                return PROTO_ERROR;
             }
         } else if (rc == KV_ERR_NOT_FOUND) {
             snprintf(resp_buf, resp_size, "(nil)\n");
@@ -159,7 +166,7 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         } else {
             snprintf(resp_buf, resp_size, "ERR get failed\n");
         }
-        return PROTO_CONTINUE;
+        return rc == KV_OK || rc == KV_ERR_NOT_FOUND ? PROTO_CONTINUE : PROTO_ERROR;
     }
 
     if (strcasecmp(cmd, "DEL") == 0) {
@@ -168,11 +175,11 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         p = read_token(p, key, sizeof(key), &key_trunc);
         if (key[0] == '\0' || *skip_ws(p) != '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'DEL' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         if (key_trunc) {
             snprintf(resp_buf, resp_size, "ERR key too long\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
 
         int rc = kv_delete(key);
@@ -180,7 +187,8 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
             persistence_note_write();
             if (persistence_is_aof_enabled()) {
                 if (aof_append_del(persistence_get_aof_path(), key) != PERSIST_OK) {
-                    fprintf(stderr, "[AOF] warning: failed to append DEL %s\n", key);
+                    snprintf(resp_buf, resp_size, "ERR DEL applied in memory but AOF append failed\n");
+                    return PROTO_ERROR;
                 }
             }
             snprintf(resp_buf, resp_size, "OK\n");
@@ -189,13 +197,13 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         } else {
             snprintf(resp_buf, resp_size, "ERR delete failed\n");
         }
-        return PROTO_CONTINUE;
+        return rc == KV_OK || rc == KV_ERR_NOT_FOUND ? PROTO_CONTINUE : PROTO_ERROR;
     }
 
     if (strcasecmp(cmd, "SAVE") == 0 || strcasecmp(cmd, "BGSAVE") == 0) {
         if (*skip_ws(p) != '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for '%s' command\n", cmd);
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         pid_t child_pid = -1;
         int rc = kv_bgsave(persistence_get_rdb_path(), &child_pid);
@@ -206,13 +214,13 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
         } else {
             snprintf(resp_buf, resp_size, "ERR background save failed\n");
         }
-        return PROTO_CONTINUE;
+        return rc == PERSIST_OK ? PROTO_CONTINUE : PROTO_ERROR;
     }
 
     if (strcasecmp(cmd, "STATS") == 0) {
         if (*skip_ws(p) != '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for 'STATS' command\n");
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         if (g_stats_cb != NULL) {
             g_stats_cb(resp_buf, resp_size);
@@ -225,12 +233,28 @@ int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
     if (strcasecmp(cmd, "EXIT") == 0 || strcasecmp(cmd, "QUIT") == 0) {
         if (*skip_ws(p) != '\0') {
             snprintf(resp_buf, resp_size, "ERR wrong number of arguments for '%s' command\n", cmd);
-            return PROTO_CONTINUE;
+            return PROTO_ERROR;
         }
         snprintf(resp_buf, resp_size, "Bye!\n");
         return PROTO_EXIT;
     }
 
     snprintf(resp_buf, resp_size, "ERR unknown command\n");
-    return PROTO_CONTINUE;
+    return PROTO_ERROR;
+}
+
+int protocol_execute_line(const char *line, char *resp_buf, size_t resp_size) {
+    return execute_line(line, resp_buf, resp_size, 0);
+}
+
+int protocol_execute_request(char *line, size_t len, char *resp_buf, size_t resp_size) {
+    if (len && line[len - 1] == '\r') {
+        line[--len] = '\0';
+    }
+    /* Check raw bytes before C string parsing can hide part of a frame. */
+    if (memchr(line, '\0', len) || strpbrk(line, "\t\r\n")) {
+        snprintf(resp_buf, resp_size, "ERR invalid request\n");
+        return PROTO_ERROR;
+    }
+    return execute_line(line, resp_buf, resp_size, 1);
 }

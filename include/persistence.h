@@ -20,6 +20,8 @@ const char *persistence_get_rdb_path(void);
 const char *persistence_get_aof_path(void);
 int persistence_is_aof_enabled(void);
 void persistence_note_write(void);
+/* Optional child-only resource cleanup immediately after a snapshot fork. */
+void persistence_set_child_cleanup(void (*cleanup)(void *), void *ctx);
 unsigned long persistence_get_dirty(void);
 
 /* Save current database snapshot atomically (write .tmp then rename). */
